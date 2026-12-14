@@ -155,7 +155,7 @@ jobs:
           path: gitleaks-report.json
           if-no-files-found: ignore
 
-      # Fail the job last, so the table/comment/Slack steps all run first.
+      # Fail the job last, so the table/comment steps all run first.
       - name: Fail if secrets were found
         if: always() && inputs.fail-on-findings && steps.scan.outputs.findings != '0'
         run: |
