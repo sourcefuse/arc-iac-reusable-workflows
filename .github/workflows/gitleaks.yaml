@@ -1,0 +1,163 @@
+name: Gitleaks Secret Scan (Reusable)
+
+# Reusable gitleaks secret scan, shared across repos.
+#
+# Call it from a repo with:
+#
+#   jobs:
+#     gitleaks:
+#       uses: sourcefuse/arc-iac-reusable-workflows/.github/workflows/gitleaks.yaml@v1.0
+#
+# Uses the gitleaks CLI directly (no gitleaks-action license required).
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: "Runner label to run the scan on."
+        required: false
+        type: string
+        default: "ubuntu-latest"
+      gitleaks-version:
+        description: "Pinned gitleaks CLI version."
+        required: false
+        type: string
+        default: "8.21.2"
+      fetch-depth:
+        description: "Checkout history depth (0 = full history for a complete scan)."
+        required: false
+        type: number
+        default: 0
+      fail-on-findings:
+        description: "Fail the job when secrets are found (blocks PR merge if required check)."
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  gitleaks:
+    name: Gitleaks Scan
+    runs-on: ${{ inputs.runner }}
+    env:
+      GITLEAKS_VERSION: ${{ inputs.gitleaks-version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          # Full history so gitleaks scans every commit, not just the tip.
+          fetch-depth: ${{ inputs.fetch-depth }}
+
+      - name: Install gitleaks
+        run: |
+          curl -sSL \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            -o gitleaks.tar.gz
+          tar -xzf gitleaks.tar.gz gitleaks
+          sudo mv gitleaks /usr/local/bin/gitleaks
+          gitleaks version
+
+      - name: Run gitleaks
+        id: scan
+        run: |
+          # --redact hides secret values. --exit-code 0 keeps the job going so
+          # later steps can build the report and comment before failing explicitly.
+          gitleaks detect \
+            --source . \
+            --redact \
+            --verbose \
+            --report-format json \
+            --report-path gitleaks-report.json \
+            --exit-code 0
+
+          if [ -s gitleaks-report.json ]; then
+            COUNT=$(jq 'length' gitleaks-report.json)
+          else
+            COUNT=0
+          fi
+          echo "findings=$COUNT" >> "$GITHUB_OUTPUT"
+          echo "Gitleaks found $COUNT finding(s)."
+
+      - name: Build findings table
+        id: report
+        if: always()
+        env:
+          FINDINGS: ${{ steps.scan.outputs.findings }}
+        run: |
+          REPORT_MD=gitleaks-findings.md
+
+          {
+            echo "## 🔒 Gitleaks Secret Scan"
+            echo ""
+            echo "- **Repository:** \`${{ github.repository }}\`"
+            echo "- **Commit:** \`${{ github.sha }}\`"
+            echo "- **Event:** \`${{ github.event_name }}\`"
+            echo ""
+          } > "$REPORT_MD"
+
+          if [ "${FINDINGS:-0}" = "0" ] || [ ! -s gitleaks-report.json ]; then
+            echo "✅ **No secrets detected.**" >> "$REPORT_MD"
+          else
+            {
+              echo "❌ **${FINDINGS} potential secret(s) detected.**"
+              echo ""
+              echo "| Rule | File | Line | Commit | Author |"
+              echo "|------|------|------|--------|--------|"
+              jq -r '.[] | "| \(.RuleID) | `\(.File)` | \(.StartLine) | `\(.Commit[0:8])` | \(.Author) |"' gitleaks-report.json
+            } >> "$REPORT_MD"
+          fi
+
+          # Publish to the run summary page.
+          cat "$REPORT_MD" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Post findings as PR comment
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- gitleaks-scan-report -->';
+            let body = marker + '\n';
+            try {
+              body += fs.readFileSync('gitleaks-findings.md', 'utf8');
+            } catch (e) {
+              body += '## 🔒 Gitleaks Secret Scan\n\n_Report file not found._';
+            }
+
+            const { owner, repo } = context.repo;
+            const issue_number = context.payload.pull_request.number;
+
+            // Find an existing sticky comment to update, else create one.
+            const comments = await github.paginate(
+              github.rest.issues.listComments,
+              { owner, repo, issue_number, per_page: 100 }
+            );
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
+
+      - name: Upload gitleaks report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gitleaks-report
+          path: gitleaks-report.json
+          if-no-files-found: ignore
+
+      # Fail the job last, so the table/comment/Slack steps all run first.
+      - name: Fail if secrets were found
+        if: always() && inputs.fail-on-findings && steps.scan.outputs.findings != '0'
+        run: |
+          echo "::error::Gitleaks detected ${{ steps.scan.outputs.findings }} potential secret(s). Failing the job."
+          exit 1
